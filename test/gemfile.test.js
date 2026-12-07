@@ -19,10 +19,27 @@ describe('gemfile', function() {
 
       gemfile.interpret('hello');
 
-      assert.isTrue(warn.called);
-      assert.isTrue(warn.calledWithMatch(/^Are you sure/));
+      try {
+        assert.isTrue(warn.called);
+        assert.isTrue(warn.calledWithMatch(/^Are you sure/));
+      } finally {
+        warn.restore();
+      }
+    });
 
-      warn.reset();
+    it('sends the warning to options.warn instead of console.warn', function() {
+      let consoleWarn = sinon.stub(console, 'warn');
+      let customWarn = sinon.spy();
+
+      try {
+        gemfile.interpret('hello', false, {warn: customWarn});
+
+        assert.isTrue(customWarn.calledOnce);
+        assert.isTrue(customWarn.calledWithMatch(/^Are you sure/));
+        assert.isFalse(consoleWarn.called);
+      } finally {
+        consoleWarn.restore();
+      }
     });
 
     describe('reads a Gemfile.lock', function() {
@@ -164,6 +181,133 @@ describe('gemfile', function() {
         let output = gemfile.interpret(file, true);
         assert.deepEqual(output, expected, 'deep equals');
       });
+    });
+  });
+
+  describe('gemfileLockToDependencies', function() {
+    const lockfile = [
+      'GEM',
+      '  remote: https://rubygems.org/',
+      '  specs:',
+    ];
+    const footer = [
+      '',
+      'PLATFORMS',
+      '  ruby',
+      '',
+    ];
+    function lock(specs, dependencies) {
+      return lockfile.concat(specs.map(l => '    ' + l), ['', 'DEPENDENCIES'],
+        dependencies.map(d => '  ' + d), footer).join('\n');
+    }
+
+    it('builds the dependency tree for a real Gemfile.lock', function() {
+      let tree = gemfile.gemfileLockToDependencies(file);
+
+      assert.lengthOf(Object.keys(tree), 48);
+      assert.deepEqual(tree.capybara.dependencies['rack-test'], {
+        name: 'rack-test',
+        version: '0.6.3',
+        dependencies: {
+          rack: {name: 'rack', version: '1.6.4', dependencies: {}},
+        },
+      });
+      assert.equal(tree.capybara.version, '2.4.4');
+      assert.equal(tree.capybara.dependencies['mime-types'].version, '2.99');
+    });
+
+    it('skips dependencies that are missing from specs, such as bundler', function() {
+      let tree = gemfile.gemfileLockToDependencies(file);
+
+      assert.equal(tree.rails.version, '4.2.5');
+      assert.property(tree.rails.dependencies, 'railties');
+      assert.notProperty(tree.rails.dependencies, 'bundler');
+    });
+
+    it('skips a top-level dependency that is missing from specs', function() {
+      let tree = gemfile.gemfileLockToDependencies(
+        lock(['rake (13.0.0)'], ['rake', 'not-in-specs']));
+
+      assert.deepEqual(tree, {
+        rake: {name: 'rake', version: '13.0.0', dependencies: {}},
+      });
+    });
+
+    it('strips the ! suffix from git dependencies', function() {
+      let tree = gemfile.gemfileLockToDependencies(
+        fs.readFileSync('test/Gemfile2.lock', 'utf8'));
+
+      assert.sameMembers(Object.keys(tree),
+        ['fastreader', 'nokogiri', 'pdfkit', 'rack', 'rspec']);
+      assert.equal(tree.rspec.name, 'rspec');
+      assert.equal(tree.rspec.version, '3.6.0.beta1');
+      assert.sameMembers(Object.keys(tree.rspec.dependencies),
+        ['rspec-core', 'rspec-expectations', 'rspec-mocks']);
+      assert.equal(tree.nokogiri.version, '1.0.0');
+    });
+
+    it('returns an empty tree when DEPENDENCIES is missing', function() {
+      let lockWithoutDeps = lockfile.concat(['    rake (13.0.0)'], footer).join('\n');
+      let tree = gemfile.gemfileLockToDependencies(lockWithoutDeps, {warn: function() {}});
+
+      assert.deepEqual(tree, {});
+    });
+
+    it('shares the subtree object of a gem reached through several paths', function() {
+      let tree = gemfile.gemfileLockToDependencies(lock([
+        'a (1.0.0)',
+        '  c (= 3.0.0)',
+        'b (2.0.0)',
+        '  c (= 3.0.0)',
+        'c (3.0.0)',
+        '  d (>= 0)',
+        'd (4.0.0)',
+      ], ['a', 'b', 'c']));
+
+      assert.strictEqual(tree.a.dependencies.c, tree.b.dependencies.c);
+      assert.strictEqual(tree.a.dependencies.c, tree.c);
+      assert.deepEqual(tree.c, {
+        name: 'c',
+        version: '3.0.0',
+        dependencies: {d: {name: 'd', version: '4.0.0', dependencies: {}}},
+      });
+    });
+
+    it('throws a 422 error with the chain on a cyclic dependency', function() {
+      let cyclic = lock([
+        'a (1.0.0)',
+        '  b (= 2.0.0)',
+        'b (2.0.0)',
+        '  a (= 1.0.0)',
+      ], ['a']);
+
+      let error;
+      try {
+        gemfile.gemfileLockToDependencies(cyclic);
+      } catch (e) {
+        error = e;
+      }
+
+      assert.instanceOf(error, Error);
+      assert.equal(error.message, 'Cyclic dependency detected in lockfile');
+      assert.equal(error.code, 422);
+      assert.deepEqual(error.meta, {dep: 'a', chain: ['a', 'b']});
+    });
+
+    it('passes options.warn through to interpret', function() {
+      let consoleWarn = sinon.stub(console, 'warn');
+      let customWarn = sinon.spy();
+
+      try {
+        let tree = gemfile.gemfileLockToDependencies('hello', {warn: customWarn});
+
+        assert.deepEqual(tree, {});
+        assert.isTrue(customWarn.calledOnce);
+        assert.isTrue(customWarn.calledWithMatch(/^Are you sure/));
+        assert.isFalse(consoleWarn.called);
+      } finally {
+        consoleWarn.restore();
+      }
     });
   });
 });

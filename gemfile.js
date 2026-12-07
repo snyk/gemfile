@@ -13,10 +13,17 @@ const RUBY = /^ruby\s(.*)/;
 module.exports = {
   interpret,
   parse,
-  parseSync
+  parseSync,
+  gemfileLockToDependencies
 };
 
-function interpret(string, extractMeta) {
+function getWarn(options) {
+  return options && typeof options.warn === 'function' ?
+    options.warn :
+    console.warn;
+}
+
+function interpret(string, extractMeta, options) {
   assert(
     typeof string === 'string',
     'gemfile.interpret expects a UTF-8 Gemfile.lock string source.'
@@ -115,7 +122,7 @@ function interpret(string, extractMeta) {
   let hasPlatformsKey = keys.indexOf('PLATFORMS') > -1;
 
   if (!hasGemKey || !hasDependenciesKey || !hasPlatformsKey) {
-    console.warn([
+    getWarn(options)([
       'Are you sure this a Gemfile.lock?',
       'If it is, please file an issue on Github: https://github.com/treycordova/gemfile/issues.',
       'Regardless, gemfile parsed whatever you gave it.'
@@ -157,7 +164,7 @@ function interpret(string, extractMeta) {
   return gemfile;
 }
 
-function parse(path, extractMeta) {
+function parse(path, extractMeta, options) {
   path = typeof path === 'string' ?
     path :
     GEMFILE_DEFAULT_LOCATION;
@@ -167,16 +174,62 @@ function parse(path, extractMeta) {
       if (error) {
         return reject(`Couldn't find a Gemfile at the specified location: ${path}.`);
       } else {
-        return resolve(interpret(gemfile, extractMeta));
+        return resolve(interpret(gemfile, extractMeta, options));
       }
     });
   });
 }
 
-function parseSync(path, extractMeta) {
+function parseSync(path, extractMeta, options) {
   path = typeof path === 'string' ?
     path :
     GEMFILE_DEFAULT_LOCATION;
 
-  return interpret(fs.readFileSync(path, 'utf8'), extractMeta);
+  return interpret(fs.readFileSync(path, 'utf8'), extractMeta, options);
+}
+
+function detectCycles(dep, chain) {
+  if (chain.indexOf(dep) >= 0) {
+    const error = Error('Cyclic dependency detected in lockfile');
+    const UNPROCESSABLE_ENTITY = 422;
+    error.code = UNPROCESSABLE_ENTITY;
+    error.meta = { dep, chain };
+    throw error;
+  }
+}
+
+function gemfileReducer(lockFile, allDeps, ancestors) {
+  return function(deps, dep) {
+    const gemspec = lockFile.specs[dep];
+    // If a dependency isn't included in the specs, ignore it rather than
+    // failing all processing. This happens for bundler itself: it is not
+    // listed in the Gemfile.lock specs even when it is a dependency.
+    if (gemspec) {
+      detectCycles(dep, ancestors);
+      if (allDeps.has(dep)) {
+        deps[dep] = allDeps.get(dep);
+      } else {
+        deps[dep] = {
+          name: dep,
+          version: gemspec.version,
+        };
+        allDeps.set(dep, deps[dep]);
+        deps[dep].dependencies = Object.keys(gemspec)
+          .filter(k => k !== 'version')
+          .reduce(gemfileReducer(lockFile, allDeps, ancestors.concat([dep])), {});
+      }
+    }
+    return deps;
+  };
+}
+
+// Converts Gemfile.lock contents into a nested dependency tree keyed by gem
+// name. Repeated gems share the same subtree object.
+function gemfileLockToDependencies(fileContents, options) {
+  const lockFile = interpret(fileContents, true, options);
+
+  return Object.keys(lockFile.dependencies || {})
+    // sanitise git deps with no exact version, listed as `rspec!`
+    .map(dep => dep.match(/[^!]+/)[0])
+    .reduce(gemfileReducer(lockFile, new Map(), []), {});
 }
