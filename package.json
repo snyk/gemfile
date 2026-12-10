@@ -2,6 +2,7 @@
   "name": "@snyk/gemfile",
   "description": "A Gemfile.lock parser for Node.js represented with JSON.",
   "main": "gemfile.js",
+  "types": "gemfile.d.ts",
   "scripts": {
     "test": "./node_modules/.bin/mocha"
   },
@@ -17,7 +18,8 @@
     "url": "https://github.com/snyk/gemfile/issues"
   },
   "files": [
-    "gemfile.js"
+    "gemfile.js",
+    "gemfile.d.ts"
   ],
   "keywords": [
     "Gemfile",
